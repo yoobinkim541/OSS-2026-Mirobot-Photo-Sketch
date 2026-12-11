@@ -23,6 +23,23 @@ from . import sketch_pipeline as sp
 FACE_CROP_SIDE = 500     # 얼굴 세밀 처리용 조각의 긴 변 (px)
 MIN_RANGE_SCALE = 0.3    # 종이 맞춤이 펜 범위를 벗어날 때 이보다 더 줄여야 하면 맞춤을 쓰지 않음
 
+# stage_summaries의 단계별 가장 긴 한 줄 (숫자 자리는 넉넉히). 단계 띠가 버튼 폭을 처음부터 이만큼 잡아
+# 다시 계산할 때마다 숫자 자릿수에 따라 띠 전체가 좌우로 밀리지 않게 함
+SUMMARY_WIDEST = {
+    "source": f"888×888px · 배경 제거 · {max(faces.FRAME_NAMES.values(), key=len)}(자동)",
+    "prep": "블러 88px · 미디언 88",
+    "edges": "경계 888,888px",
+    "trace": "획 8888 · 버림 8888",
+    "dedupe": "획 8888 · 조각 8888 제거",
+    "merge": "획 8888",
+    "face": "얼굴 8 · 획 8888",
+    "clutter": "획 8888 · 지움 8888",
+    "simplify": "획 8888 · 점 88,888",
+    "tone": "빗금 8888획 · 머리 결 8888획",
+    "edit": "획 8888 · 후보 8888 · 제안 88",
+    "paper": "888.8분 · 888×888mm",
+}
+
 
 class SessionError(Exception):
     """사용자·에이전트에게 그대로 보여 줄 수 있는 오류."""
@@ -200,9 +217,14 @@ class SketchSession:
             self.generation += 1
 
     # ------------------------------------------------------------ 처리
-    def set_image(self, path):
-        gray = sp.load_gray(path)
-        color = sp.load_color(path)
+    @staticmethod
+    def read_image(path):
+        """사진 파일 -> (흑백, 컬러) 긴 변 800px. 큰 사진은 읽기만 수백 ms라 GUI는 작업 스레드에서 부름."""
+        return sp.load_gray(path), sp.load_color(path)
+
+    def set_image(self, path, images=None):
+        """images: read_image(path)로 미리 읽어 둔 (흑백, 컬러). 없으면 여기서 읽음."""
+        gray, color = images if images is not None else self.read_image(path)
         with self.lock:
             self.image_path = str(path)
             self.color = color            # 화면·에이전트에 보여 줄 컬러 원본

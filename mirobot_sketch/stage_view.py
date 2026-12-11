@@ -16,37 +16,51 @@ from .theme import ACCENT, BG, BORDER, CARD, MUTED, SELECTED, SURFACE, TEXT, Fil
 THUMB_H, THUMB_W = 56, 92
 STRIP_GAP = 8                  # 단계 버튼 사이 간격 (양쪽 4씩)
 MIN_BUTTON_W = THUMB_W + 40    # 이보다 좁아지면 띠를 가로로 넘겨 봄
+STRIP_BUTTON_PAD = 28          # 단계 버튼 글자 양옆 여백 (둥근 모서리 칸 포함, 배율 적용 전 px)
 ZOOM_STEP = 1.25               # 큰 보기 [+]/[−] 한 번에 확대·축소 비율
+RESIZE_SETTLE_MS = 150         # 창 크기가 이만큼 멈춰 있으면 큰 보기를 새 크기로 한 번 그림
+LOADING_DELAY_MS = 150         # 계산이 이보다 오래 걸릴 때만 '계산 중' 표시 (짧은 계산에 깜빡이지 않게)
+
+
+def text_height(font_obj, lines):
+    """글자 n줄 높이 (위젯 배율 적용 전 px). 글이 바뀌어도 칸 높이가 그대로이도록 최소 높이로 씀.
+    배율을 곱한 글꼴의 줄 높이는 배율 전 줄 높이 × 배율보다 1~2px 클 때가 있어 줄마다 1px 여유를 둠."""
+    return lines * (font_obj.metrics("linespace") + 1)
 
 
 class StageStrip(ctk.CTkScrollableFrame):
     """단계 썸네일 띠. 누르면 on_select(stage_id). 다시 계산될 단계는 글자를 흐리게.
     공간이 넉넉하면 버튼이 띠 폭을 나눠 채우고, 모자라면 최소 폭을 지키며 휠·Shift+휠로 좌우로 넘긴다."""
 
-    def __init__(self, master, stages, on_select, font, titles=None):
+    def __init__(self, master, stages, on_select, font, titles=None, widest=None):
+        """widest: 단계별 가장 긴 결과 한 줄. 버튼 폭을 처음부터 그만큼 잡아 둠 (그보다 길면 그때 넓힘)."""
         super().__init__(master, orientation="horizontal", height=THUMB_H + 62,
                          fg_color=CARD, corner_radius=14, border_width=1, border_color=BORDER)
         self.buttons, self._imgs, self.selected = {}, {}, None
         self._button_w = MIN_BUTTON_W
         self.titles = titles or {st.id: st.label for st in stages}
+        self._font = font(12)
+        self._widths = {}               # 단계별 글이 차지한 가장 넓은 폭 (줄지 않음)
         for st in stages:
             b = ctk.CTkButton(self, text=self.titles[st.id], compound="top", width=MIN_BUTTON_W,
-                              height=THUMB_H + 54, corner_radius=10, font=font(12),
+                              height=THUMB_H + 54, corner_radius=10, font=self._font,
                               fg_color="transparent", border_width=1, border_color=BORDER,
                               text_color=TEXT, hover_color=SURFACE,
                               command=lambda sid=st.id: on_select(sid))
             b.pack(side="left", padx=STRIP_GAP // 2, pady=5)
             self.buttons[st.id] = b
+            self._widths[st.id] = 0
+            self._fit_width(st.id, self.titles[st.id] + "\n" + (widest or {}).get(st.id, ""))
         self._parent_canvas.bind("<Configure>", self._on_resize, add="+")
 
     def _on_resize(self, event):
-        """띠 폭에 맞춰 버튼 폭을 나눔 (배율 1.0 단위)."""
+        """띠 폭에 맞춰 버튼 폭을 나눔 (배율 1.0 단위). 글이 그보다 긴 버튼은 글 폭을 지킴."""
         avail = event.width / self._get_widget_scaling() - 12
         width = max(MIN_BUTTON_W, int(avail / len(self.buttons)) - STRIP_GAP)
         if abs(width - self._button_w) >= 2:
             self._button_w = width
-            for b in self.buttons.values():
-                b.configure(width=width)
+            for sid, b in self.buttons.items():
+                b.configure(width=max(width, self._widths[sid]))
         self.after_idle(self._reveal_selected)
 
     def _mouse_wheel_all(self, event):
@@ -74,7 +88,17 @@ class StageStrip(ctk.CTkScrollableFrame):
         """썸네일 아래에 "번호 이름 / 결과 한 줄" (값을 바꾸면 어느 단계 숫자가 바뀌는지 보이게)."""
         for sid, b in self.buttons.items():
             line = summaries.get(sid, "")
-            b.configure(text=self.titles[sid] + (f"\n{line}" if line else ""))
+            text = self.titles[sid] + (f"\n{line}" if line else "")
+            self._fit_width(sid, text)
+            b.configure(text=text)
+
+    def _fit_width(self, sid, text):
+        """글이 길어지면 버튼을 넓히되 줄이지는 않음: 다시 계산할 때마다 숫자 자릿수에 따라
+        버튼 폭이 바뀌어 띠 전체가 좌우로 밀리지 않게."""
+        need = max(self._font.measure(line) for line in text.split("\n")) + STRIP_BUTTON_PAD
+        if need > self._widths[sid]:
+            self._widths[sid] = need
+            self.buttons[sid].configure(width=max(self._button_w, need))
 
     def clear(self):
         """썸네일·결과 한 줄을 모두 지움 (새 그림을 시작하기 전 빈 상태)."""
@@ -96,13 +120,17 @@ class StageStrip(ctk.CTkScrollableFrame):
             return
         button = self.buttons[self.selected]
         canvas = self._parent_canvas
-        width = max(self.winfo_width(), 1)
-        left, right = canvas.xview()
-        start, end = button.winfo_x() / width, (button.winfo_x() + button.winfo_width()) / width
-        if start < left:
-            canvas.xview_moveto(start)
-        elif end > right:
-            canvas.xview_moveto(end - (right - left))
+        total = max(self.winfo_width(), 1)
+        # Tk는 보기 시작 위치를 xscrollincrement 배수로 반올림함 (CTk가 리눅스에서 30px로 둠):
+        # 그 배수로 직접 맞춰야 끝 버튼이 반올림에 밀려 몇 px 잘리지 않음 (끝을 넘으면 Tk가 끝에 딱 맞춤)
+        step = int(float(canvas.cget("xscrollincrement"))) or 1
+        left, width = canvas.canvasx(0), canvas.winfo_width()
+        x0 = button.winfo_x()
+        x1 = x0 + button.winfo_width()
+        if x0 < left:
+            canvas.xview_moveto(x0 // step * step / total)
+        elif x1 > left + width:
+            canvas.xview_moveto(-(-(x1 - width) // step) * step / total)
 
     def set_stale(self, stage_ids):
         stale = set(stage_ids)
@@ -131,8 +159,11 @@ class BigView(ctk.CTkFrame):
                               state="disabled")
             b.pack(side="right", padx=(0, 6))
             self.zoom_btns.append(b)
+        # 설명은 언제나 2줄 높이: 첫 단계(1줄)와 나머지(2줄)를 오갈 때 아래 그림 칸 크기가 바뀌지 않게
+        sub_font = font(13)
         self.subtitle = ctk.CTkLabel(self, text="사진을 선으로 바꾸고, 로봇으로 그려 보세요.",
-                                     font=font(13), text_color=MUTED, anchor="w", justify="left")
+                                     font=sub_font, text_color=MUTED, anchor="nw", justify="left",
+                                     height=text_height(sub_font, 2))
         self.subtitle.pack(fill="x", padx=16, pady=(4, 8))
         self.note = ctk.CTkLabel(self, text="", font=font(13, "bold"), text_color=TEXT, anchor="w", justify="left")
         # 그림 바로 아래: 비교·겹치기 (그림을 보면서 손이 가는 자리)
@@ -163,6 +194,10 @@ class BigView(ctk.CTkFrame):
         self.ax.axis("off")
         self.canvas = FigureCanvasTkAgg(self.fig, master=canvas_frame)
         self.canvas.get_tk_widget().pack(fill="both", expand=True, padx=6, pady=6)
+        # matplotlib는 크기가 1px 바뀔 때마다 그림 전체를 다시 그림(고해상도 화면에서 한 번에 0.1~0.2초).
+        # 창을 끄는 동안은 지난 그림을 그대로 두고 멈춘 뒤 한 번만 새 크기로 그림
+        self._resize_after = self._resize_event = None
+        self.canvas.get_tk_widget().bind("<Configure>", self._on_canvas_resize)
         self.empty = ctk.CTkFrame(canvas_frame, fg_color=BG, corner_radius=0)
         ctk.CTkLabel(self.empty, text="사진 한 장, 새로운 드로잉", font=font(24, "bold"),
                      text_color=TEXT).pack(padx=24, pady=(8, 8))
@@ -176,6 +211,14 @@ class BigView(ctk.CTkFrame):
         ctk.CTkLabel(self.empty, text="JPG · PNG · WEBP · BMP", font=font(12),
                      text_color=MUTED).pack(pady=(0, 8))
         self.empty.place(relx=0.5, rely=0.5, anchor="center")
+        # 계산 중 표시: 지난 그림 위에 띄우기만 함 (place는 주변 배치를 바꾸지 않아 화면이 그대로)
+        self.loading = ctk.CTkFrame(canvas_frame, fg_color=CARD, bg_color=BG, corner_radius=12,
+                                    border_width=1, border_color=BORDER)
+        self.loading_label = ctk.CTkLabel(self.loading, text="", font=font(12, "bold"), text_color=TEXT)
+        self.loading_label.pack(padx=20, pady=(12, 6))
+        self.loading_bar = ctk.CTkProgressBar(self.loading, mode="indeterminate", width=180, height=4)
+        self.loading_bar.pack(padx=20, pady=(0, 14))
+        self._loading_after = None
         self.image = self.original = self.draw_extra = None
         self.on_view_change = None
         self._drag = None
@@ -206,6 +249,39 @@ class BigView(ctk.CTkFrame):
             self.options_frame.pack(side="bottom", fill="x", padx=12, pady=(0, 4), after=self._footer)
         else:
             self.options_frame.pack_forget()
+    def set_loading(self, text):
+        """text가 있으면 '계산 중' 표시(LOADING_DELAY_MS 뒤에 띄움, 떠 있으면 글만 바꿈), None이면 숨김."""
+        if text is None:
+            if self._loading_after is not None:
+                self.after_cancel(self._loading_after)
+                self._loading_after = None
+            self.loading_bar.stop()
+            self.loading.place_forget()
+            return
+        self.loading_label.configure(text=text)
+        if self._loading_after is None and not self.loading.winfo_manager():
+            self._loading_after = self.after(LOADING_DELAY_MS, self._show_loading)
+
+    def _show_loading(self):
+        self._loading_after = None
+        self.loading.place(relx=0.5, rely=0.5, anchor="center")
+        self.loading_bar.start()
+
+    def _on_canvas_resize(self, event):
+        self._resize_event = event
+        if self._resize_after is not None:
+            self.after_cancel(self._resize_after)
+        self._resize_after = self.after(RESIZE_SETTLE_MS, self._apply_resize)
+
+    def _apply_resize(self):
+        self._resize_after = None
+        self.canvas.resize(self._resize_event)
+
+    def destroy(self):
+        for after_id in (self._resize_after, self._loading_after):
+            if after_id is not None:
+                self.after_cancel(after_id)
+        super().destroy()
 
     def clear(self):
         """큰 보기를 빈 화면으로."""
