@@ -84,6 +84,18 @@ def load_color(img_path, max_side=DEFAULT_MAX_SIDE):
     return resize_max_side(img, max_side)
 
 
+def preload_heavy_modules():
+    """계산 중에 처음 불러오면 화면이 멈추는 무거운 모듈을 미리 불러옵니다 (GUI가 창을 띄우기 전에 부름).
+    import는 끝날 때까지 GIL을 놓지 않아, 작업 스레드에서 처음 불러오면 그동안 화면 스레드가 멈춥니다
+    (실측: skimage.morphology 0.17초, scipy.spatial 0.12초, rembg 0.39초 — 느린 노트북에선 몇 배)."""
+    import scipy.spatial  # noqa: F401
+    import skimage.morphology  # noqa: F401
+    try:
+        import rembg  # noqa: F401
+    except ImportError:       # 선택 기능: 없으면 배경 제거를 켤 때 안내함
+        pass
+
+
 def remove_background_bgr(img_path, max_side=DEFAULT_MAX_SIDE, cache_dir=None):
     """rembg로 배경을 제거하고 흰 배경 위에 합성한 컬러(BGR) 이미지를 반환합니다.
     rembg는 선택 기능이라 필요할 때만 import 합니다 (첫 실행 시 모델 다운로드).
@@ -113,7 +125,8 @@ def remove_background_bgr(img_path, max_side=DEFAULT_MAX_SIDE, cache_dir=None):
             "pip install \"mirobot-sketch[rembg]\" 로 설치하거나 배경 제거를 끄세요."
         ) from e
 
-    fg = Image.open(io.BytesIO(remove(data))).convert("RGBA")
+    # PIL 이미지로 주고받음: 바이트로 주면 rembg가 결과를 PNG로 압축하고 여기서 다시 풀어 큰 사진에서 1초 넘게 더 걸림
+    fg = remove(Image.open(io.BytesIO(data))).convert("RGBA")
     white_bg = Image.new("RGBA", fg.size, (255, 255, 255, 255))
     rgb = np.array(Image.alpha_composite(white_bg, fg).convert("RGB"))
     composited = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)

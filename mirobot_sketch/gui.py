@@ -41,8 +41,8 @@ from . import limits, robot_status
 from . import paper_mapping as pm
 from . import paths, presets, stages, ui_scale
 from . import sketch_pipeline as sp
-from .session import SketchSession
-from .stage_view import BigView, ParamControls, ProposalBar, StageStrip
+from .session import SUMMARY_WIDEST, SketchSession
+from .stage_view import BigView, ParamControls, ProposalBar, StageStrip, text_height
 from .theme import ACCENT, BAD, BG, BORDER, CARD, MUTED, OK, SURFACE, TEXT, WARN, FilledButton, configure_widgets
 
 # 한글이 네모로 깨지지 않도록 설치된 한글 글꼴 사용 (Windows: 맑은 고딕)
@@ -82,7 +82,8 @@ class Card(ctk.CTkFrame):
 
 
 class StatCard(ctk.CTkFrame):
-    """아래쪽 요약 카드: 제목 / 큰 값 / 설명."""
+    """아래쪽 요약 카드: 제목 / 큰 값 / 설명. 설명 칸은 줄 수와 상관없이 높이가 같음
+    (설명이 1줄↔3줄로 바뀔 때 카드 줄이 커졌다 줄면서 위의 큰 보기까지 흔들리지 않게)."""
 
     def __init__(self, master, title):
         super().__init__(master, fg_color=CARD, corner_radius=14, border_width=1, border_color=BORDER)
@@ -92,16 +93,23 @@ class StatCard(ctk.CTkFrame):
         self.value = ctk.CTkLabel(self, text="—", font=self._value_font, text_color=TEXT,
                                   anchor="w", justify="left")
         self.value.pack(fill="x", padx=16)
-        self.sub = ctk.CTkLabel(self, text="", font=font(12), text_color=MUTED, anchor="w", justify="left",
-                                wraplength=230)
+        self._sub_font = font(12)
+        self.sub = ctk.CTkLabel(self, text="", font=self._sub_font, text_color=MUTED, anchor="nw", justify="left",
+                                wraplength=230, height=text_height(self._sub_font, 2))
         self.sub.pack(fill="x", padx=16, pady=(0, 10))
+        self._width = None
         self.bind("<Configure>", self._resize_content, add="+")
 
     def _resize_content(self, event):
         width = max(60, int(event.width / self._get_widget_scaling()) - 32)
-        for label in (self.heading, self.value, self.sub):    # 좁은 카드에서도 잘리지 않고 줄바꿈
+        if width == self._width:      # 높이만 바뀐 경우: 다시 맞출 것이 없음
+            return
+        self._width = width
+        narrow = width < 160
+        for label in (self.heading, self.value):    # 좁은 카드에서도 잘리지 않고 줄바꿈
             label.configure(wraplength=width)
-        size = 18 if width < 160 else 23
+        self.sub.configure(wraplength=width, height=text_height(self._sub_font, 4 if narrow else 2))
+        size = 18 if narrow else 23
         if self._value_font.cget("size") != size:
             self._value_font.configure(size=size)
 
@@ -139,6 +147,7 @@ class SketchApp:
         self.stage_id = "source"
         self._workers = 0              # 돌고 있는 재계산 스레드 수
         self._recompute_after = None   # 예약된 재계산 (after id)
+        self._load_seq = 0               # 사진 열기 순번 (늦게 끝난 예전 사진 읽기는 버림)
         self._recompute_pending = False  # 에이전트 작업 중 들어온 재계산 요청 (끝나면 실행)
         self.drawing = False             # 로봇으로 그리는 중 (조절·편집·재계산 잠금)
         self.draw_window = None
@@ -315,8 +324,9 @@ class SketchApp:
                                                font=font(13), height=38)
         self.type_seg.set(presets.IMAGE_TYPES["illustration"]["label"])
         self.type_seg.pack(fill="x", padx=14, pady=(4, 2))
+        # 종류마다 설명이 1~3줄이라 세 줄 높이로 고정 (종류를 바꿀 때 아래 칸들이 위아래로 밀리지 않게)
         self.type_hint = ctk.CTkLabel(c1, text="", font=font(12), text_color=MUTED, wraplength=wrap,
-                                      anchor="w", justify="left")
+                                      anchor="nw", justify="left", height=text_height(font(12), 3))
         self.type_hint.pack(fill="x", padx=14, pady=(2, 8))
         ctk.CTkLabel(c1, text="선의 상세도", font=font(13, "bold"), anchor="w").pack(fill="x", padx=14)
         self.detail_seg = ctk.CTkSegmentedButton(c1, values=DETAIL_LABELS, command=lambda _: self.apply_detail_preset(),
@@ -391,7 +401,8 @@ class SketchApp:
         self.prev_stage_btn = ctk.CTkButton(workspace, text="←  이전 단계", command=lambda: self._step_stage(-1), **nav)
         self.prev_stage_btn.pack(side="right", padx=6)
         self.strip = StageStrip(right, stages.ALL_STAGES, self.select_stage, font,
-                                titles={st.id: stages.stage_title(st.id) for st in stages.ALL_STAGES})
+                                titles={st.id: stages.stage_title(st.id) for st in stages.ALL_STAGES},
+                                widest=SUMMARY_WIDEST)
         self.strip.grid(row=1, column=0, sticky="ew", pady=(0, 10))
         body = ctk.CTkFrame(right, fg_color="transparent")
         body.grid(row=2, column=0, sticky="nsew")
@@ -416,10 +427,7 @@ class SketchApp:
         self.st_size = StatCard(self.stats, "그림 크기")
         self.st_time = StatCard(self.stats, "예상 시간")
         self.st_sim = StatCard(self.stats, "로봇 시뮬레이션")
-        self.st_strokes.set("—", "이미지를 열면 자동으로 계산")
-        self.st_size.set("—", "A4 종이 기준 · mm")
-        self.st_time.set("—", "그리기와 이동 시간을 포함")
-        self.st_sim.set("미검증", "드로잉 전 관절 한계 확인")
+        self._reset_stats()
         self._right, self._stats_side = right, None
         self._layout_stats()
         right.bind("<Configure>", self._layout_stats, add="+")
@@ -430,8 +438,10 @@ class SketchApp:
         self.progress = ctk.CTkProgressBar(statusbar, mode="determinate", width=200, height=8)
         self.progress.pack(side="left", padx=(24, 16), pady=16)
         self.progress.set(0)
-        self.status = ctk.CTkLabel(statusbar, text="이미지를 열어 주세요.", font=font(13), text_color=ACCENT,
-                                   wraplength=900, anchor="w", justify="left")
+        # 상태 문구는 1~2줄을 오가므로 2줄 높이를 잡아 둠 (문구가 바뀔 때마다 상태 줄이 커졌다 줄며 위 화면 전체가 들썩이지 않게)
+        status_font = font(13)
+        self.status = ctk.CTkLabel(statusbar, text="이미지를 열어 주세요.", font=status_font, text_color=ACCENT,
+                                   wraplength=900, anchor="w", justify="left", height=text_height(status_font, 2))
         self.status.pack(side="left", fill="x", expand=True, padx=(0, 24), pady=6)
         ui_scale.follow_width(self.status, statusbar, 280)
         self._build_controls()
@@ -557,12 +567,12 @@ class SketchApp:
         self.type_hint.configure(text=t["why"])
         self.session.apply_preset(self._type_key())
         self._sync_controls_from_session()
-        self._schedule_recompute()
+        self._schedule_recompute(0)      # 누르는 선택이라 슬라이더처럼 기다릴 필요 없음
 
     def apply_detail_preset(self):
         self.session.apply_preset(detail=self._detail_key())
         self._sync_controls_from_session()
-        self._schedule_recompute()
+        self._schedule_recompute(0)
 
     def _locked(self):
         """세션을 다른 쪽(에이전트·로봇 그리기·자동 세팅)이 쓰는 중이면 True: 조절과 재계산을 받지 않음."""
@@ -583,16 +593,46 @@ class SketchApp:
             self.load_image(path)
 
     def load_image(self, path):
-        try:
-            self.session.set_image(path)
-        except ValueError as e:
-            messagebox.showerror("오류", str(e))
+        """큰 사진은 읽기(디코딩)만 수백 ms라 작업 스레드에서 읽고, 다 읽으면 화면을 한 번에 새 사진으로 바꿈."""
+        self._load_seq += 1
+        seq = self._load_seq
+        self._worker_started("사진 여는 중...")
+
+        def work():
+            try:
+                images = SketchSession.read_image(path)
+            except ValueError as e:
+                self._ui(messagebox.showerror, "오류", str(e))
+                self._set_status("사진을 열지 못했습니다.")
+            else:
+                self._ui(self._show_new_image, seq, path, images)
+            finally:
+                self._ui(self._worker_done)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _show_new_image(self, seq, path, images):
+        """새 사진: 이름·원본·띠·숫자를 한 번에 바꾸고 (지난 사진의 썸네일·숫자는 지움) 곧바로 계산 시작."""
+        if seq != self._load_seq:
             return
+        self.session.set_image(path, images)
         self.traj_btn.configure(state="disabled")
         self.path_label.configure(text=Path(path).name)
+        self.strip.clear()
         self.strip.set_thumbnail("source", self.session.color)
+        self._reset_stats()
+        self.refresh_proposals(redraw=False)
         self.select_stage("source")
-        self._schedule_recompute(0)
+        if self._recompute_after is not None:
+            self.root.after_cancel(self._recompute_after)
+        # 예약하지 않고 바로 시작: 사진 읽기 작업이 끝나기 전에 계산이 붙어야 '계산 중' 표시가 끊기지 않음
+        self._start_recompute()
+
+    def _reset_stats(self):
+        self.st_strokes.set("—", "이미지를 열면 자동으로 계산")
+        self.st_size.set("—", "A4 종이 기준 · mm")
+        self.st_time.set("—", "그리기와 이동 시간을 포함")
+        self.st_sim.set("미검증", "드로잉 전 관절 한계 확인")
 
     def select_stage(self, stage_id):
         self.stage_id = stage_id
@@ -700,11 +740,7 @@ class SketchApp:
         if self.drawing:
             messagebox.showinfo("알림", "로봇이 그리는 중에는 편집을 적용할 수 없습니다.")
             return
-        if self._workers == 0:
-            self.progress.configure(mode="indeterminate")
-            self.progress.start()
-        self._workers += 1
-        self._set_status("편집 적용 중...")
+        self._worker_started("편집 적용 중...")
 
         def work():
             try:
@@ -850,14 +886,7 @@ class SketchApp:
             self._recompute_pending = True   # 에이전트·드로잉·자동 세팅이 끝나면 다시 계산
             return
         self.strip.set_stale(self.session.dirty_stages())
-        if self._workers == 0:
-            self.progress.configure(mode="indeterminate")
-            self.progress.start()
-        self._workers += 1
-        if self.session.needs_rembg():
-            self._set_status("배경 제거 중 (rembg, 한 번만 오래 걸림)...")
-        else:
-            self._set_status("계산 중...")
+        self._worker_started("배경 제거 중 (rembg, 한 번만 오래 걸림)..." if self.session.needs_rembg() else "계산 중...")
         threading.Thread(target=self._recompute_worker, daemon=True).start()
 
     def _recompute_worker(self):
@@ -870,6 +899,15 @@ class SketchApp:
         finally:
             self._ui(self._worker_done)
 
+    def _worker_started(self, text):
+        """미리보기를 바꿀 작업 시작: 화면 배치는 그대로 두고 큰 보기 위에 '계산 중'만 띄움."""
+        if self._workers == 0:
+            self.progress.configure(mode="indeterminate")
+            self.progress.start()
+        self._workers += 1
+        self._set_status(text)
+        self.view.set_loading(text)
+
     def _worker_done(self):
         self._workers -= 1
         if self._workers == 0:
@@ -877,6 +915,7 @@ class SketchApp:
             self.progress.configure(mode="determinate")
             self.progress.set(0)
             self.strip.set_stale(())
+            self.view.set_loading(None)
 
     def _show_result(self, r, status="완료. 로봇 시뮬레이션으로 관절 한계를 확인해 보세요."):
         self.traj_btn.configure(state="normal")
@@ -1109,15 +1148,13 @@ class SketchApp:
             self.root.after_cancel(self._recompute_after)
             self._recompute_after = None
         self._recompute_pending = False
+        self._load_seq += 1                       # 읽고 있던 사진은 버림
         self.session.reset()
         self.path_label.configure(text="선택된 파일 없음")
         self.strip.clear()
         self.view.clear()
         self.proposal_bar.pack_forget()
-        self.st_strokes.set("—", "")
-        self.st_size.set("—", "")
-        self.st_time.set("—", "")
-        self.st_sim.set("—", "")
+        self._reset_stats()
         self.traj_btn.configure(state="disabled")
         self.stage_id = "source"
         self.strip.select("source")
@@ -1181,6 +1218,7 @@ def main():
         except (AttributeError, OSError):
             pass
     ctk.set_appearance_mode("Light")
+    sp.preload_heavy_modules()                  # 창을 띄우기 전에 (첫 계산 중 화면이 멈추지 않게)
     root = ctk.CTk()
     app = SketchApp(root)
     if "--setup-rviz" in sys.argv[1:]:          # 설치 프로그램의 "RViz 3D 환경도 설치" 선택
